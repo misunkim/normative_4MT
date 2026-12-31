@@ -1,0 +1,1934 @@
+---
+title: "analysisAll_20261230"
+author: "Misun Kim"
+date: "2026-12-30"
+output: html_document
+---
+This R markdown generate the figures and result for Kim et al. "Spatial memory assessment for early detection of Alzheimer’s disease: normative data, diagnostic performance and cross-population generalisability of the Four Mountains Test" (preprint)
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+## Load library
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(nlme)
+library(lme4)
+library(flextable)
+library(officer)
+library(gamlss)
+library(pROC)
+```
+## set aesthetics
+```{r}
+my_colours <- c(
+  "ctrl(EU)" = "#0072B2",
+  "ctrl(CN)" = "#56B4E9",
+  "MCI-(EU)" = "#F2B84B",
+  "MCI+(EU)" = "#B35806",
+  "MCI(EU)"  = "#404040",
+  "MCI(CN)"  = "#7F7F7F"
+)
+```
+
+## Load all preprocessed data
+```{r}
+df_total<-read.csv("data_all_20261007.csv") #all data including up to 5 visit of EPAD and PREVENT data from publicly available source
+df_total<-df_total%>%mutate(ratio_TauAbeta=ptau/abeta)
+
+```
+
+## Load shanghai data
+```{r}
+df_shanghai<-read.csv("Shanghai_4MT_withSCI_clean.csv") # latest version (n=415)
+df_shanghai<-df_shanghai%>%mutate(group=case_when(Diagnosis=="NC"~"ctrl(CN)",
+                                                  Diagnosis=="SCD"~"SCD(CN)",
+                                                  Diagnosis=="MCI"~"MCI(CN)"),
+                                  ethnicity="Chinese", country="China",
+                                  sex=case_when(sex=="M"~"Male", sex=="F"~"Female"),
+                                )
+df_shanghai$dataset="shanghai"
+```
+
+## Select data for normative data
+In EPAD,only include first visit. we want each participant to contribute only once to the normative data.Exclude anyone with CDR>0 or dementia_diagnosis=Y (*to my surprise, few participants have contradictory result between CDR and df dementia_diagnosis, Diagnosis is Yes, but CDR is normal, 0 ).
+In PREVENT,exclude Addenbrook score below 88 (this is the value used in Ritchie 2024) 
+
+```{r}
+df_norm<-df_total%>%filter(ace_score>=88|is.na(ace_score), visit=="V1", dementia_diagnosed=="N"|is.na(dementia_diagnosed), cdr_global_score==0 | is.na(cdr_global_score), !is.na(yrEdu))
+
+print(sprintf("EPAD first visit, n=%d", df_total%>%filter(dataset=="EPAD",visit=="V1")%>%nrow()))
+print(sprintf("EPAD first visit, CDR>0, n=%d", df_total%>%filter(dataset=="EPAD",visit=="V1",cdr_global_score>0)%>%nrow()))
+print(sprintf("EPAD first visit, dementia_diagnosed, n=%d", df_total%>%filter(dataset=="EPAD",visit=="V1",dementia_diagnosed=="Y")%>%nrow()))
+print(sprintf("normative data in EPAD, n=%d",df_norm%>%filter(dataset=="EPAD")%>%nrow()))
+
+print(sprintf("PREVENT, n=%d", df_total%>%filter(dataset=="PREVENT")%>%nrow()))
+print(sprintf("PREVENT, ACE-III<88, n=%d", df_total%>%filter(dataset=="PREVENT", ace_score<88)%>%nrow()))
+print(sprintf("normative data in PREVENT, n=%d",df_norm%>%filter(dataset=="PREVENT")%>%nrow()))
+
+```
+
+## select MCI group in EPAD
+```{r}
+df_MCI<-df_total%>%filter(visit=="V1",cdr_global_score>0, !is.na(abeta))%>%mutate(    
+    group_Abeta = case_when(
+      abeta < 1000 ~ "MCI+(Abeta only)", # based on Ritchie et al 2020 amyloid grouping for EPAD data
+      abeta >= 1000 ~ "MCI-(Abeta only)",
+    ),
+    group = case_when(
+      ratio_TauAbeta >0.023 ~ "MCI+(EU)", # based on Roche Elecsys Method Sheet (Dennis thinks it's better to use TauAbeta ratio than Abeta alone)
+      ratio_TauAbeta <= 0.023 ~ "MCI-(EU)",
+    ),
+    )
+# check consistency between the two criteria (Abeta only vs. pTau/Abeta)
+table(df_MCI$group, df_MCI$group_Abeta)
+```
+
+## [supple Table 1] Table for basic demographic info for each population
+```{r}
+df=df_norm
+print(sprintf("---demographic----"))
+print(sprintf("total:%d, female=%.3f", nrow(df), mean(df$sex=='Female')))
+print(sprintf("age:mean=%.1f, SD=%.1f", mean(df$age), sd(df$age)))
+print(sprintf("year of education:mean=%.1f, SD=%.1f", mean(df$yrEdu, na.rm=TRUE), sd(df$yrEdu, na.rm=TRUE)))
+
+df_tmp<-df%>%summarise(n_reported=sum(ethnicity!=""),
+                            n_caucasian=sum(ethnicity%in%c("Caucasian","Caucasian/white")),
+                            prop_caucasian=n_caucasian/n_reported)
+
+print(sprintf("ethnicity reported n=%d, Caucasian n=%d,proportion=%.3f",df_tmp$n_reported,df_tmp$n_caucasian,df_tmp$prop_caucasian))
+
+
+df<-df%>%mutate(age_group=cut(age, breaks=c(40,50,60,70,80,90), right=FALSE, labels=c("40-49","50-59","60-69","70-79","80-89")))
+
+df<-df%>%mutate(edu_group=cut(yrEdu, breaks=c(-Inf,12,16,Inf), right=FALSE, labels=c("<12 years","12-15 years",">=16 years")))
+
+make_summary <- function(df, var, label) {
+
+  df %>%
+    filter(!is.na(.data[[var]])) %>%
+    count(.data[[var]], name = "n") %>%
+    mutate(
+      Percentage = 100 * n / sum(n),
+      Characteristic = label,
+      Level = as.character(.data[[var]])
+    ) %>%
+    select(Characteristic, Level, n, Percentage)
+}
+
+
+table1 <- bind_rows(
+  make_summary(df, "sex",    "sex"),
+  make_summary(df, "age_group",    "age (years)"),
+  make_summary(df, "edu_group",    "years of education"),
+  make_summary(df, "country", "country"),
+)
+
+ft <- flextable(table1)
+
+ft <- ft %>%
+  colformat_double(
+    j = "Percentage",
+    digits = 1
+  ) %>%
+  merge_v(j = "Characteristic") 
+
+# Rows after which a characteristic block ends
+group_end_rows <- table1 %>%
+  mutate(row_id = row_number()) %>%
+  group_by(Characteristic) %>%
+  summarise(row_id = max(row_id)) %>%
+  pull(row_id)
+
+# Do not need a separator after the final row
+group_end_rows <- group_end_rows[group_end_rows < nrow(table1)]
+
+group_border <- fp_border(color = "black", width = 1)
+ft<-ft%>% hline(
+    i = group_end_rows,
+    border = group_border,
+    part = "body"
+  )
+
+print(ft)
+#save_as_docx(ft, path="Table1_demographics.docx")
+```
+## binomial model (GAMLSS) 
+```{r}
+# 1 subject has missing years of education information and I will exclude this participant
+df_fit<-df_norm%>%filter(age>0, !is.na(sex), yrEdu>0)%>%select(score_4MT, age, sex, yrEdu, country,dataset)
+
+model1<-gamlss(cbind(score_4MT, 15-score_4MT)~age, family=BB, data=df_fit)
+model2<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age), family=BB, data=df_fit)
+model3<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+yrEdu, family=BB, data=df_fit)
+model4<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu), family=BB, data=df_fit)
+model5<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu)+sex, family=BB,data=df_fit)
+model6<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu)+sex+country, family=BB,data=df_fit)
+
+#model5_BI<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu)+sex, family=BI,data=df_fit)
+#df_fit_ptau<-df_total%>%filter(age>0, !is.na(sex), yrEdu>0,ptau>0)%>%select(score_4MT, age, sex, yrEdu, country,ptau)
+#model4_woPtau<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu)+sex+country, family=BB,data=df_fit_ptau)
+#model4_wPtau<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu)+sex+country+ptau, family=BB,data=df_fit_ptau)
+
+summary(model5)
+
+# to check whether there is systematic difference between the EPAD and PREVENT cohorts
+model7<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu)+sex+dataset, family=BB, data=df_fit)
+AIC(model7, model5)
+#AIC(model5, model5_BI) # in case I should defend the choice of beta-binomial vs. simple binomial
+
+# robust norm (after removing asymptomatic Abeta positive people)
+data_healthyAbetaNeg<-df_norm%>%filter(age>0, !is.na(sex), yrEdu>0, ratio_TauAbeta<=0.023)%>%select(score_4MT, age, sex, yrEdu, country)
+model5_robust<-gamlss(cbind(score_4MT, 15-score_4MT)~pb(age)+pb(yrEdu)+sex, family=BB,data=data_healthyAbetaNeg)
+
+```
+## [supple Table 2]  model comparisons
+```{r}
+models <- list(
+  model1 = model1,
+  model2 = model2,
+  model3 = model3,
+  model4 = model4,
+  model5 = model5,
+  model6 = model6
+)
+
+model_labels <- c(
+  model1 = "linear age",
+  model2 = "nonlinear age",
+  model3 = "nonlinear age + linear years of education",
+  model4 = "nonlinear age + nonlinear years of education",
+  model5 = "nonlinear age + nonlinear years of education + sex",
+  model6 = "nonlinear age + nonlinear years of education + sex + country"
+)
+
+model_table <- tibble(
+  Model = names(models),
+  Specification = unname(model_labels[names(models)]),
+  df = sapply(models, function(m) m$df.fit),
+  AIC = sapply(models, function(m) m$aic),
+#  BIC = sapply(models, function(m) m$sbc),
+  pseudo_R2 = sapply(
+    models,
+    function(m) Rsq(m, type = "Cragg Uhler")
+  )
+) %>%
+  mutate(
+    delta_AIC = AIC - min(AIC),
+#    delta_BIC = BIC - min(BIC)
+  )
+
+ft2<-flextable(model_table)
+
+ft2 <- ft2 %>%
+  colformat_double(
+    j = "df",
+    digits = 1
+  ) %>%
+  colformat_double(
+    j = "AIC",
+    digits = 0
+  ) %>%
+  colformat_double(
+    j = "delta_AIC",
+    digits = 0
+  ) %>%
+  colformat_double(
+    j = "pseudo_R2",
+    digits = 3
+  ) 
+print(ft2)
+
+```
+
+## [Fig 2A] visualise the effect of age on 4MT 
+I'm trying to get 95% CI in the estimated age-dependent normative mean. Binomial model used logistic regression(linear regression on log odd (-inf, inf), instead of raw probability (0,1)) and plogis is the cumulative distribution function of logistic distribution.    
+This is different from 95% interval for individual score (qBB(0.025), qBB(0.975))
+```{r, fig.width=4, fig.height=3}
+# Prediction grid
+df_fit$sex<-factor(df_fit$sex)
+pred_age <- expand.grid(
+  age = seq(
+    min(df_fit$age, na.rm = TRUE),
+    max(df_fit$age, na.rm = TRUE),
+    length.out = 200
+  ),
+  yrEdu = mean(df_fit$yrEdu, na.rm = TRUE),
+  sex = levels(df_fit$sex)
+)
+
+pred_age$sex <- factor(
+  pred_age$sex,
+  levels = levels(df_fit$sex)
+)
+
+# Needed for predictAll() refitting; its weight is effectively zero
+pred_age$score_4MT <- round(median(df_fit$score_4MT, na.rm = TRUE))
+
+# Predictions + SE on the LINK (logit) scale
+p_age <- predictAll(
+  model5,
+  newdata = pred_age,
+  type = "link",
+  se.fit = TRUE,
+  use.weights = TRUE,
+  data = df_fit,
+  output = "data.frame"
+)
+# Add predictions to grid
+pred_age$eta    <- p_age$mu
+pred_age$eta_se <- p_age$mu.se
+
+# Transform from logit(mu) -> mu -> score out of 15
+pred_age$pred_score <- 15 * plogis(pred_age$eta)
+
+pred_age$lower <- 15 * plogis(
+  pred_age$eta - 1.96 * pred_age$eta_se
+)
+
+pred_age$upper <- 15 * plogis(
+  pred_age$eta + 1.96 * pred_age$eta_se
+)
+
+# Plot
+fig_age <- ggplot(
+  df_fit,
+  aes(x = age, y = score_4MT)
+) +
+  geom_jitter(
+    aes(colour = sex, shape = sex),
+    width = 0.12,
+    height = 0.12,
+    alpha = 0.45,
+    size = 1
+  ) +
+  geom_ribbon(
+    data = pred_age,
+    aes(
+      x = age,
+      ymin = lower,
+      ymax = upper,
+      fill = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    alpha = 0.18,
+    colour = NA
+  ) +
+  geom_line(
+    data = pred_age,
+    aes(
+      x = age,
+      y = pred_score,
+      colour = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    linewidth = 1.2
+  ) +
+  scale_y_continuous(
+    limits = c(0, 15),
+    breaks = 0:15
+  ) +
+  labs(
+    x = "Age (years)",
+    y = "4MT score",
+    colour = "Sex",
+    fill = "Sex",
+    shape = "Sex"
+  ) +
+  theme_classic(base_size = 14)
+
+fig_age
+```
+
+## [Fig 2B] visualise the effect of education on 4MT
+```{r, fig.width=4, fig.height=3}
+# because education has outlier value like 34 years of education (this is likely to be an outlier value due to misunderstanding of participant, or someone who did multiple PhDs...) and for such a small data points at extreme value, SE is super large and unreliable, so it is more reasonable to visualise the data with reasonable range of data (99%). However, for statistical analysis, I included all data, and removing a few outlier data doesn't much change the result.
+edu_bounds <- quantile(
+  df_fit$yrEdu,
+  probs = c(.01, .99),
+  na.rm = TRUE
+)
+edu_seq <- seq(
+  edu_bounds[1],
+  edu_bounds[2],
+  length.out = 200
+)
+
+pred_edu <- expand.grid(
+  age = mean(df_fit$age, na.rm = TRUE),
+  yrEdu = edu_seq,
+  sex = levels(df_fit$sex)
+)
+
+# Dummy response required for zero-weight refitting
+pred_edu$score_4MT <- round(median(df_fit$score_4MT, na.rm = TRUE))
+
+p_edu <- predictAll(
+  model5,
+  newdata = pred_edu,
+  type = "link",
+  se.fit = TRUE,
+  use.weights = TRUE,
+  data = df_fit,
+  output = "data.frame"
+)
+
+pred_edu$eta    <- p_edu$mu
+pred_edu$eta_se <- p_edu$mu.se
+
+pred_edu$pred_score <- 15 * plogis(pred_edu$eta)
+
+pred_edu$lower <- 15 * plogis(
+  pred_edu$eta - 1.96 * pred_edu$eta_se
+)
+
+pred_edu$upper <- 15 * plogis(
+  pred_edu$eta + 1.96 * pred_edu$eta_se
+)
+
+fig_edu <- ggplot(
+  df_fit,
+  aes(x = yrEdu, y = score_4MT)
+) +
+  geom_jitter(
+    aes(colour = sex, shape = sex),
+    width = 0.12,
+    height = 0.12,
+    alpha = 0.45,
+    size = 1
+  ) +
+  geom_ribbon(
+    data = pred_edu,
+    aes(
+      x = yrEdu,
+      ymin = lower,
+      ymax = upper,
+      fill = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    alpha = 0.18,
+    colour = NA
+  ) +
+  geom_line(
+    data = pred_edu,
+    aes(
+      x = yrEdu,
+      y = pred_score,
+      colour = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    linewidth = 1.2
+  ) +
+  scale_y_continuous(
+    limits = c(0, 15),
+    breaks = 0:15
+  ) +
+  labs(
+    x = "Years of education",
+    y = "4MT score",
+    colour = "Sex",
+    fill = "Sex",
+    shape = "Sex"
+  ) +
+  theme_classic(base_size = 14)
+
+fig_edu+ coord_cartesian(xlim = c(min(pred_edu$yrEdu, na.rm = TRUE), max(pred_edu$yrEdu,na.rm=TRUE)))
+```
+
+## [Table 1] predicted score and percentile from GAMLSS or linear regression model
+```{r}
+pred_table<-expand_grid(
+  age=c(45,55,65,75,85),
+  yrEdu=c(10,15,20),
+  sex=c("Male","Female")
+  )
+pred <- predictAll(
+  model5,
+  newdata = pred_table,
+  type = "response"
+)
+
+pred_table <- pred_table %>%
+  mutate(
+    mu = pred$mu,
+    sigma = pred$sigma,
+  )
+pred_table <- pred_table %>%
+  mutate(
+    p05 = qBB(
+      0.05,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+
+    p16 = qBB(
+      0.16,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+
+    p50 = qBB(
+      0.50,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+  )
+
+df_table <- pred_table %>%
+  select(yrEdu, age, sex, p05, p16, p50) %>%
+  mutate(
+    sex = recode(sex,
+                 "Male" = "male",
+                 "Female" = "female")
+  ) %>%
+  pivot_wider(
+    names_from = sex,
+    values_from = c(p05, p16, p50),
+    names_glue = "{sex}_{.value}"
+  ) %>%
+  select(
+    yrEdu, age,
+    male_p05, male_p16, male_p50,
+    female_p05, female_p16, female_p50
+  ) %>%
+  arrange(yrEdu, age)
+
+# ------------------------------------------------------------
+# Create publication-style table
+# ------------------------------------------------------------
+
+ft <- flextable(df_table)
+
+# Lower header row
+ft <- set_header_labels(
+  ft,
+  yrEdu      = "",
+  age        = "",
+  male_p05   = "5th percentile",
+  male_p16   = "16th percentile",
+  male_p50   = "Median",
+  female_p05 = "5th percentile",
+  female_p16 = "16th percentile",
+  female_p50 = "Median"
+)
+
+# Upper header row: grouped by sex
+ft <- add_header_row(
+  ft,
+  values = c(
+    "Years of education",
+    "Age",
+    "Male",
+    "Female"
+  ),
+  colwidths = c(1, 1, 3, 3)
+)
+
+# Merge repeated education values vertically
+ft <- merge_v(
+  ft,
+  j = "yrEdu"
+)
+
+# Centre merged cells vertically
+ft <- valign(
+  ft,
+  j = "yrEdu",
+  valign = "center",
+  part = "body"
+)
+
+# ------------------------------------------------------------
+# Formatting
+# ------------------------------------------------------------
+
+ft <- theme_booktabs(ft)
+
+ft <- align(
+  ft,
+  align = "center",
+  part = "all"
+)
+
+ft <- bold(
+  ft,
+  part = "header"
+)
+
+ft <- fontsize(
+  ft,
+  size = 10,
+  part = "all"
+)
+
+ft <- font(
+  ft,
+  fontname = "Arial",
+  part = "all"
+)
+
+ft <- padding(
+  ft,
+  padding.top = 3,
+  padding.bottom = 3,
+  part = "all"
+)
+
+ft <- autofit(ft)
+
+# Rows after which a characteristic block ends
+group_end_rows <- df_table %>%
+  mutate(row_id = row_number()) %>%
+  group_by(yrEdu) %>%
+  summarise(row_id = max(row_id)) %>%
+  pull(row_id)
+
+# Do not need a separator after the final row
+group_end_rows <- group_end_rows[group_end_rows < nrow(df_table)]
+
+group_border <- fp_border(color = "black", width = 1)
+ft<-ft%>% hline(
+    i = group_end_rows,
+    border = group_border,
+    part = "body"
+  )
+
+ft
+```
+## [Fig 2B] visualise the effect of education on 4MT
+```{r, fig.width=4, fig.height=3}
+# because education has outlier value like 34 years of education (this is likely to be an outlier value due to misunderstanding of participant, or someone who did multiple PhDs...) and for such a small data points at extreme value, SE is super large and unreliable, so it is more reasonable to visualise the data with reasonable range of data (99%). However, for statistical analysis, I included all data, and removing a few outlier data doesn't much change the result.
+edu_bounds <- quantile(
+  df_fit$yrEdu,
+  probs = c(.01, .99),
+  na.rm = TRUE
+)
+edu_seq <- seq(
+  edu_bounds[1],
+  edu_bounds[2],
+  length.out = 200
+)
+
+pred_edu <- expand.grid(
+  age = mean(df_fit$age, na.rm = TRUE),
+  yrEdu = edu_seq,
+  sex = levels(df_fit$sex)
+)
+
+# Dummy response required for zero-weight refitting
+pred_edu$score_4MT <- round(median(df_fit$score_4MT, na.rm = TRUE))
+
+p_edu <- predictAll(
+  model5,
+  newdata = pred_edu,
+  type = "link",
+  se.fit = TRUE,
+  use.weights = TRUE,
+  data = df_fit,
+  output = "data.frame"
+)
+
+pred_edu$eta    <- p_edu$mu
+pred_edu$eta_se <- p_edu$mu.se
+
+pred_edu$pred_score <- 15 * plogis(pred_edu$eta)
+
+pred_edu$lower <- 15 * plogis(
+  pred_edu$eta - 1.96 * pred_edu$eta_se
+)
+
+pred_edu$upper <- 15 * plogis(
+  pred_edu$eta + 1.96 * pred_edu$eta_se
+)
+
+fig_edu <- ggplot(
+  df_fit,
+  aes(x = yrEdu, y = score_4MT)
+) +
+  geom_jitter(
+    aes(colour = sex, shape = sex),
+    width = 0.12,
+    height = 0.12,
+    alpha = 0.45,
+    size = 1
+  ) +
+  geom_ribbon(
+    data = pred_edu,
+    aes(
+      x = yrEdu,
+      ymin = lower,
+      ymax = upper,
+      fill = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    alpha = 0.18,
+    colour = NA
+  ) +
+  geom_line(
+    data = pred_edu,
+    aes(
+      x = yrEdu,
+      y = pred_score,
+      colour = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    linewidth = 1.2
+  ) +
+  scale_y_continuous(
+    limits = c(0, 15),
+    breaks = 0:15
+  ) +
+  labs(
+    x = "Years of education",
+    y = "4MT score",
+    colour = "Sex",
+    fill = "Sex",
+    shape = "Sex"
+  ) +
+  theme_classic(base_size = 14)
+
+fig_edu+ coord_cartesian(xlim = c(min(pred_edu$yrEdu, na.rm = TRUE), max(pred_edu$yrEdu,na.rm=TRUE)))
+```
+
+## [Table 1] predicted score and percentile from GAMLSS or linear regression model
+```{r}
+pred_table<-expand_grid(
+  age=c(45,55,65,75,85),
+  yrEdu=c(10,15,20),
+  sex=c("Male","Female")
+  )
+pred <- predictAll(
+  model5,
+  newdata = pred_table,
+  type = "response"
+)
+
+pred_table <- pred_table %>%
+  mutate(
+    mu = pred$mu,
+    sigma = pred$sigma,
+  )
+pred_table <- pred_table %>%
+  mutate(
+    p05 = qBB(
+      0.05,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+
+    p16 = qBB(
+      0.16,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+
+    p50 = qBB(
+      0.50,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+  )
+
+df_table <- pred_table %>%
+  select(yrEdu, age, sex, p05, p16, p50) %>%
+  mutate(
+    sex = recode(sex,
+                 "Male" = "male",
+                 "Female" = "female")
+  ) %>%
+  pivot_wider(
+    names_from = sex,
+    values_from = c(p05, p16, p50),
+    names_glue = "{sex}_{.value}"
+  ) %>%
+  select(
+    yrEdu, age,
+    male_p05, male_p16, male_p50,
+    female_p05, female_p16, female_p50
+  ) %>%
+  arrange(yrEdu, age)
+
+# ------------------------------------------------------------
+# Create publication-style table
+# ------------------------------------------------------------
+
+ft <- flextable(df_table)
+
+# Lower header row
+ft <- set_header_labels(
+  ft,
+  yrEdu      = "",
+  age        = "",
+  male_p05   = "5th percentile",
+  male_p16   = "16th percentile",
+  male_p50   = "Median",
+  female_p05 = "5th percentile",
+  female_p16 = "16th percentile",
+  female_p50 = "Median"
+)
+
+# Upper header row: grouped by sex
+ft <- add_header_row(
+  ft,
+  values = c(
+    "Years of education",
+    "Age",
+    "Male",
+    "Female"
+  ),
+  colwidths = c(1, 1, 3, 3)
+)
+
+# Merge repeated education values vertically
+ft <- merge_v(
+  ft,
+  j = "yrEdu"
+)
+
+# Centre merged cells vertically
+ft <- valign(
+  ft,
+  j = "yrEdu",
+  valign = "center",
+  part = "body"
+)
+
+# ------------------------------------------------------------
+# Formatting
+# ------------------------------------------------------------
+
+ft <- theme_booktabs(ft)
+
+ft <- align(
+  ft,
+  align = "center",
+  part = "all"
+)
+
+ft <- bold(
+  ft,
+  part = "header"
+)
+
+ft <- fontsize(
+  ft,
+  size = 10,
+  part = "all"
+)
+
+ft <- font(
+  ft,
+  fontname = "Arial",
+  part = "all"
+)
+
+ft <- padding(
+  ft,
+  padding.top = 3,
+  padding.bottom = 3,
+  part = "all"
+)
+
+ft <- autofit(ft)
+
+# Rows after which a characteristic block ends
+group_end_rows <- df_table %>%
+  mutate(row_id = row_number()) %>%
+  group_by(yrEdu) %>%
+  summarise(row_id = max(row_id)) %>%
+  pull(row_id)
+
+# Do not need a separator after the final row
+group_end_rows <- group_end_rows[group_end_rows < nrow(df_table)]
+
+group_border <- fp_border(color = "black", width = 1)
+ft<-ft%>% hline(
+    i = group_end_rows,
+    border = group_border,
+    part = "body"
+  )
+
+ft
+```
+## [Fig 2B] visualise the effect of education on 4MT
+```{r, fig.width=4, fig.height=3}
+# because education has outlier value like 34 years of education (this is likely to be an outlier value due to misunderstanding of participant, or someone who did multiple PhDs...) and for such a small data points at extreme value, SE is super large and unreliable, so it is more reasonable to visualise the data with reasonable range of data (99%). However, for statistical analysis, I included all data, and removing a few outlier data doesn't much change the result.
+edu_bounds <- quantile(
+  df_fit$yrEdu,
+  probs = c(.01, .99),
+  na.rm = TRUE
+)
+edu_seq <- seq(
+  edu_bounds[1],
+  edu_bounds[2],
+  length.out = 200
+)
+
+pred_edu <- expand.grid(
+  age = mean(df_fit$age, na.rm = TRUE),
+  yrEdu = edu_seq,
+  sex = levels(df_fit$sex)
+)
+
+# Dummy response required for zero-weight refitting
+pred_edu$score_4MT <- round(median(df_fit$score_4MT, na.rm = TRUE))
+
+p_edu <- predictAll(
+  model5,
+  newdata = pred_edu,
+  type = "link",
+  se.fit = TRUE,
+  use.weights = TRUE,
+  data = df_fit,
+  output = "data.frame"
+)
+
+pred_edu$eta    <- p_edu$mu
+pred_edu$eta_se <- p_edu$mu.se
+
+pred_edu$pred_score <- 15 * plogis(pred_edu$eta)
+
+pred_edu$lower <- 15 * plogis(
+  pred_edu$eta - 1.96 * pred_edu$eta_se
+)
+
+pred_edu$upper <- 15 * plogis(
+  pred_edu$eta + 1.96 * pred_edu$eta_se
+)
+
+fig_edu <- ggplot(
+  df_fit,
+  aes(x = yrEdu, y = score_4MT)
+) +
+  geom_jitter(
+    aes(colour = sex, shape = sex),
+    width = 0.12,
+    height = 0.12,
+    alpha = 0.45,
+    size = 1
+  ) +
+  geom_ribbon(
+    data = pred_edu,
+    aes(
+      x = yrEdu,
+      ymin = lower,
+      ymax = upper,
+      fill = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    alpha = 0.18,
+    colour = NA
+  ) +
+  geom_line(
+    data = pred_edu,
+    aes(
+      x = yrEdu,
+      y = pred_score,
+      colour = sex,
+      group = sex
+    ),
+    inherit.aes = FALSE,
+    linewidth = 1.2
+  ) +
+  scale_y_continuous(
+    limits = c(0, 15),
+    breaks = 0:15
+  ) +
+  labs(
+    x = "Years of education",
+    y = "4MT score",
+    colour = "Sex",
+    fill = "Sex",
+    shape = "Sex"
+  ) +
+  theme_classic(base_size = 14)
+
+fig_edu+ coord_cartesian(xlim = c(min(pred_edu$yrEdu, na.rm = TRUE), max(pred_edu$yrEdu,na.rm=TRUE)))
+```
+
+## [Table 1] predicted score and percentile from GAMLSS or linear regression model
+```{r}
+pred_table<-expand_grid(
+  age=c(45,55,65,75,85),
+  yrEdu=c(10,15,20),
+  sex=c("Male","Female")
+  )
+pred <- predictAll(
+  model5,
+  newdata = pred_table,
+  type = "response"
+)
+
+pred_table <- pred_table %>%
+  mutate(
+    mu = pred$mu,
+    sigma = pred$sigma,
+  )
+pred_table <- pred_table %>%
+  mutate(
+    p05 = qBB(
+      0.05,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+
+    p16 = qBB(
+      0.16,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+
+    p50 = qBB(
+      0.50,
+      mu = mu,
+      sigma = sigma,
+      bd = 15
+    ),
+  )
+
+df_table <- pred_table %>%
+  select(yrEdu, age, sex, p05, p16, p50) %>%
+  mutate(
+    sex = recode(sex,
+                 "Male" = "male",
+                 "Female" = "female")
+  ) %>%
+  pivot_wider(
+    names_from = sex,
+    values_from = c(p05, p16, p50),
+    names_glue = "{sex}_{.value}"
+  ) %>%
+  select(
+    yrEdu, age,
+    male_p05, male_p16, male_p50,
+    female_p05, female_p16, female_p50
+  ) %>%
+  arrange(yrEdu, age)
+
+# ------------------------------------------------------------
+# Create publication-style table
+# ------------------------------------------------------------
+
+ft <- flextable(df_table)
+
+# Lower header row
+ft <- set_header_labels(
+  ft,
+  yrEdu      = "",
+  age        = "",
+  male_p05   = "5th percentile",
+  male_p16   = "16th percentile",
+  male_p50   = "Median",
+  female_p05 = "5th percentile",
+  female_p16 = "16th percentile",
+  female_p50 = "Median"
+)
+
+# Upper header row: grouped by sex
+ft <- add_header_row(
+  ft,
+  values = c(
+    "Years of education",
+    "Age",
+    "Male",
+    "Female"
+  ),
+  colwidths = c(1, 1, 3, 3)
+)
+
+# Merge repeated education values vertically
+ft <- merge_v(
+  ft,
+  j = "yrEdu"
+)
+
+# Centre merged cells vertically
+ft <- valign(
+  ft,
+  j = "yrEdu",
+  valign = "center",
+  part = "body"
+)
+
+# ------------------------------------------------------------
+# Formatting
+# ------------------------------------------------------------
+
+ft <- theme_booktabs(ft)
+
+ft <- align(
+  ft,
+  align = "center",
+  part = "all"
+)
+
+ft <- bold(
+  ft,
+  part = "header"
+)
+
+ft <- fontsize(
+  ft,
+  size = 10,
+  part = "all"
+)
+
+ft <- font(
+  ft,
+  fontname = "Arial",
+  part = "all"
+)
+
+ft <- padding(
+  ft,
+  padding.top = 3,
+  padding.bottom = 3,
+  part = "all"
+)
+
+ft <- autofit(ft)
+
+# Rows after which a characteristic block ends
+group_end_rows <- df_table %>%
+  mutate(row_id = row_number()) %>%
+  group_by(yrEdu) %>%
+  summarise(row_id = max(row_id)) %>%
+  pull(row_id)
+
+# Do not need a separator after the final row
+group_end_rows <- group_end_rows[group_end_rows < nrow(df_table)]
+
+group_border <- fp_border(color = "black", width = 1)
+ft<-ft%>% hline(
+    i = group_end_rows,
+    border = group_border,
+    part = "body"
+  )
+
+ft
+```
+## [Fig 3A,B,D,E]calculate demographically adjusted normative percentile for every participants to compare MCI and control group in EPAD 
+```{r, fig.width=2, fig.height=3}
+library(ggpubr)
+df_norm<-df_norm%>%mutate(group="ctrl(EU)", group_Abeta="ctrl(EU)")
+# in case I want to distinguish cognitively normal (CDR=0) based on Abeta status, which I won't do it for main analysis
+
+# df_norm<-df_norm%>%mutate(
+#   group = case_when(
+#       abeta < 1000 ~ "ctrl+",
+#       abeta >= 1000 ~ "ctrl-",
+#       is.na(abeta) ~"ctrl0",
+#     ))
+
+# combine MCI and control data
+df_clinical<-bind_rows(df_MCI,df_norm)
+df_clinical$group<-factor(df_clinical$group, levels=c("ctrl(EU)","MCI-(EU)","MCI+(EU)"))
+df_clinical$group_Abeta<-factor(df_clinical$group_Abeta, levels=c("ctrl(EU)","MCI-(Abeta only)","MCI+(Abeta only)"))
+
+# compute demographic-adjusted percentile score for everyone
+pred<-predictAll(model5, newdata=df_clinical%>%select(age,yrEdu,sex), type="response")
+df_clinical <- df_clinical %>%
+  mutate(
+    mu_norm = pred$mu,
+    sigma_norm = pred$sigma,
+
+    # Lower-tail normative percentile
+    norm_percentile = pBB(
+      score_4MT,
+      mu = mu_norm,
+      sigma = sigma_norm,
+      bd = 15
+    ),
+   # Normative percentile for mid level, to account for discrete 4MT score and make the probability density symmetric
+    p_mass = dBB(
+      score_4MT,
+      mu = mu_norm,
+      sigma = sigma_norm,
+      bd = 15
+    ),
+
+    norm_percentile_mid = norm_percentile - 0.5 * p_mass,
+    
+   adj_4MT=norm_percentile_mid*100
+  )
+
+custom_symnum <- list(
+  cutpoints = c(0, 0.001, 0.01, 0.05, 1),
+  symbols = c("***", "**", "*", "ns")
+)
+test_type<-"wilcox.test"
+dot_param<-list(size=0.5,alpha=0.5)
+
+# box plot of comparison between age, years of education, raw and adjusted 4MT score
+plot_params<-tribble(
+~var, ~ylabel, ~ymin, ~ymax, ~ytick, ~comparisonLine,
+"age", "Age (years)", 35, 110,seq(50,90,20),NULL,
+"yrEdu","Education (years)", 0,40, seq(0,40,10),c(30,33,36),
+"score_4MT", "Raw 4MT score", 0,22,seq(0,15,5),NULL,
+"adj_4MT", "Adjusted 4MT centile", -10,132,seq(0,100,20),NULL
+)
+
+for (i in seq_len(nrow(plot_params))){
+  var    <- plot_params$var[i]
+  ylabel <- plot_params$ylabel[i]
+  ymin   <- plot_params$ymin[i]
+  ymax   <- plot_params$ymax[i]
+  ytick  <-plot_params$ytick[[i]]
+  comparisonLine <-plot_params$comparisonLine[[i]]
+  
+  p<-ggviolin(df_clinical, x = "group", y = var,
+          color = "group", palette = my_colours,
+          add = "jitter", legend = "none", add.params=dot_param) +
+    stat_compare_means(
+      comparisons=list(c("ctrl(EU)","MCI-(EU)"), c("MCI-(EU)","MCI+(EU)"),c("ctrl(EU)","MCI+(EU)")),
+      method = test_type,
+      label="p.signif",symnum.args=custom_symnum,label.y=comparisonLine
+      ) +
+    labs(title = "",
+         x = "",
+         y = ylabel)+
+   scale_x_discrete(
+          limits = c("ctrl(EU)", "MCI-(EU)", "MCI+(EU)"),
+          labels=c("ctrl(EU)"="ctrl", "MCI-(EU)"="MCI-","MCI+(EU)"="MCI+"))+
+  scale_y_continuous(breaks = ytick)+
+  coord_cartesian(ylim = c(ymin, ymax))
+
+  print(p)
+}
+```
+
+# [Fig 3C] Plot ROC curve and compute AUC in European data
+```{r, fig.width=2.5,fig.height=2.5}
+df_tmp<-df_clinical
+roc_raw <- roc(
+  response = df_tmp$group,
+  predictor = df_tmp$score_4MT,
+  levels = c("ctrl(EU)", "MCI+(EU)"),
+  direction = ">"
+)
+roc_raw2 <- roc(
+  response = df_tmp$group,
+  predictor = df_tmp$score_4MT,
+  levels = c("MCI-(EU)", "MCI+(EU)"),
+  direction = ">"
+)
+df_tmp$group[df_tmp$group=="MCI-(EU)"]<-"ctrl(EU)"
+roc_raw3 <- roc(
+  response = df_tmp$group,
+  predictor = df_tmp$score_4MT,
+  levels = c("ctrl(EU)", "MCI+(EU)"),
+  direction = ">"
+)
+
+roc_raw_Abeta <- roc(
+  response = df_tmp$group_Abeta,
+  predictor = df_tmp$score_4MT,
+  levels = c("ctrl(EU)", "MCI+(Abeta only)"),
+  direction = ">"
+)
+
+roc_raw_Abeta2 <- roc(
+  response = df_tmp$group_Abeta,
+  predictor = df_tmp$score_4MT,
+  levels = c("MCI-(Abeta only)", "MCI+(Abeta only)"),
+  direction = ">"
+)
+
+roc_adj <- roc(
+  response = df_tmp$group,
+  predictor = df_tmp$adj_4MT,
+  levels = c("ctrl(EU)", "MCI+(EU)"),
+  direction = ">"
+)
+
+# get optimal threshold
+opt_cutoff_raw<-coords(roc_raw, x="best", best.method="youden",ret=c("threshold","specificity","sensitivity","youden"))
+opt_cutoff_adj<-coords(roc_adj, x="best", best.method="youden",ret=c("threshold","specificity","sensitivity","youden"))
+print(opt_cutoff_raw)
+print(opt_cutoff_adj)
+ci.auc(roc_raw)
+ci.auc(roc_adj)
+# test whether two AUCs differ statistically
+roc.test(roc_raw, roc_adj, method = "delong")
+
+# 2. Store in a named list with formatted AUC labels for the legend
+roc_list <- setNames(
+  list(roc_raw, roc_adj),
+  c(
+    paste0("Raw (AUC = ", round(auc(roc_raw), 2), ")"),
+    paste0("Adjusted (AUC = ", round(auc(roc_adj), 2), ")")
+  )
+)
+
+# 3. Plot both curves together
+ggroc(roc_list, linewidth = 1.2, legacy.axes = TRUE) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
+  scale_colour_manual(values = c("steelblue", "tomato")) +
+  labs(
+    title = "ctrl vs. MCI+",
+    x = "1 - Specificity",
+    y = "Sensitivity",
+    colour=""
+  ) +
+  theme_classic()+
+  theme(legend.position = c(0.6, 0.22), # Places legend neatly inside the bottom
+        legend.background=element_blank(),
+        legend.key=element_blank(),
+        plot.title = element_text(hjust = 0.5) # Centres the main plot title
+  )
+rocTable<-data.frame(thresholds=roc_raw$thresholds,sensitivities=roc_raw$sensitivities,specificities=roc_raw$specificities)
+rocTable<-rocTable%>%mutate(youden=sensitivities+specificities-1)
+print(rocTable)
+
+rocTable$sensitivities_Abeta<-roc_raw_Abeta$sensitivities
+rocTable$specificities_Abeta<-roc_raw$specificities
+rocTable$youden_Abeta<-roc_raw_Abeta$sensitivities+roc_raw$specificities-1
+
+rocTable<-rocTable%>%mutate(youden=sensitivities+specificities-1)
+print(rocTable)
+```
+# [Fig 4A,B,C,E] Combine EU and China data, and compute the predicted 4MT score, and demographially adjusted 4MT centile
+```{r,fig.width=2.5,fig.height=3}
+df_clinical$dataset="Europe"
+df_shanghai$dataset="China"
+# combine MCI+ and MCI- in Europe to compare with Chinese MCI group
+df_clinical<-df_clinical%>%mutate(newgroup=case_when(
+  group=="ctrl(EU)" ~"ctrl(EU)",
+  group=="MCI+(EU)" ~"MCI(EU)",
+  group=="MCI-(EU)" ~"MCI(EU)"
+))
+df_shanghai<-df_shanghai%>%mutate(newgroup=group)
+# remove a few participants in China who fall outside European norm demographic (yrEdu<6year, age>=90)
+df_combine<-bind_rows(df_clinical, df_shanghai%>%filter(yrEdu>=6,age<90, newgroup%in%c("MCI(CN)","ctrl(CN)")))
+
+# print age, yrEdu for Chinese group
+print(sprintf("ctrl(CN), n=%d, proportion of female=%.3f, age=%.1f, sd=%.1f, yrEdu=%.1f, sd=%.1f", df_combine%>%filter(newgroup=="ctrl(CN)")%>%nrow(), mean(df_combine$sex[df_combine$newgroup=="ctrl(CN)"]=="Female"),
+df_combine%>%filter(newgroup=="ctrl(CN)")%>%pull(age)%>%mean(),
+df_combine%>%filter(newgroup=="ctrl(CN)")%>%pull(age)%>%sd(),
+df_combine%>%filter(newgroup=="ctrl(CN)")%>%pull(yrEdu)%>%mean(),
+df_combine%>%filter(newgroup=="ctrl(CN)")%>%pull(yrEdu)%>%sd()
+              ))
+
+print(sprintf("MCI(CN), n=%d, proportion of female=%.3f, age=%.1f, sd=%.1f, yrEdu=%.1f, sd=%.1f", df_combine%>%filter(newgroup=="MCI(CN)")%>%nrow(), mean(df_combine$sex[df_combine$newgroup=="MCI(CN)"]=="Female"),
+df_combine%>%filter(newgroup=="MCI(CN)")%>%pull(age)%>%mean(),
+df_combine%>%filter(newgroup=="MCI(CN)")%>%pull(age)%>%sd(),
+df_combine%>%filter(newgroup=="MCI(CN)")%>%pull(yrEdu)%>%mean(),
+df_combine%>%filter(newgroup=="MCI(CN)")%>%pull(yrEdu)%>%sd()
+              ))
+
+
+# caluclate adjusted score (full model vs. age only model)
+pred<-predictAll(model5, newdata=df_combine%>%select(age,yrEdu,sex), data=df_norm,type="response")
+pred_age<-predictAll(model2, newdata=df_combine%>%select(age), data=df_norm,type="response")
+
+df_combine <- df_combine %>%
+  mutate(
+    mu_norm = pred$mu,
+    sigma_norm = pred$sigma,
+
+    # Lower-tail normative percentile
+    norm_percentile = pBB(
+      score_4MT,
+      mu = mu_norm,
+      sigma = sigma_norm,
+      bd = 15
+    ),
+   # Normative percentile for mid level, to account for discrete 4MT score and make the probability density symmetric
+    p_mass = dBB(
+      score_4MT,
+      mu = mu_norm,
+      sigma = sigma_norm,
+      bd = 15
+    ),
+
+  norm_percentile_mid = norm_percentile - 0.5 * p_mass,
+    
+   adj_4MT=norm_percentile_mid*100
+  )
+
+df_combine <- df_combine %>%
+  mutate(
+    mu_norm_age = pred_age$mu,
+    sigma_norm_age = pred_age$sigma,
+
+    # Lower-tail normative percentile
+    norm_percentile = pBB(
+      score_4MT,
+      mu = mu_norm_age,
+      sigma = sigma_norm_age,
+      bd = 15
+    ),
+   # Normative percentile for mid level, to account for discrete 4MT score and make the probability density symmetric
+    p_mass = dBB(
+      score_4MT,
+      mu = mu_norm_age,
+      sigma = sigma_norm_age,
+      bd = 15
+    ),
+
+  norm_percentile_mid = norm_percentile - 0.5 * p_mass,
+    
+   adj_4MT_age=norm_percentile_mid*100
+  )
+
+# box plot of comparison between age, years of education, raw and adjusted 4MT score
+plot_params<-tribble(
+~var, ~ylabel, ~ymin, ~ymax, ~ytick, ~comparisonLine,
+"age", "Age (years)", 35, 120,seq(50,90,20),NULL,
+"yrEdu","Education (years)", 0,45, seq(0,40,10),NULL,
+"score_4MT", "Raw 4MT score", 0,26,seq(0,15,5),NULL,
+"adj_4MT", "Full-adjusted 4MT centile", -10,150,seq(0,100,20),NULL,
+"adj_4MT_age", "Age-adjusted 4MT centile", -10,150,seq(0,100,20),NULL
+)
+
+for (i in seq_len(nrow(plot_params))){
+  var    <- plot_params$var[i]
+  ylabel <- plot_params$ylabel[i]
+  ymin   <- plot_params$ymin[i]
+  ymax   <- plot_params$ymax[i]
+  ytick  <- plot_params$ytick[[i]]
+  comparisonLine <-plot_params$comparisonLine[[i]]
+  
+  df_tmp<-df_combine%>%filter(newgroup%in%c("ctrl(EU)","ctrl(CN)","MCI(CN)"))
+
+  p<-ggviolin(df_tmp,
+              x = "newgroup", y = var,
+          color = "newgroup", palette = my_colours,
+          add = "jitter", legend = "none", add.params=dot_param) +
+          stat_compare_means(
+            comparison=list(c("ctrl(EU)","ctrl(CN)"), c("ctrl(EU)", "MCI(CN)"),c("ctrl(CN)","MCI(CN)")),
+            method = test_type,
+            label="p.signif",symnum.args=custom_symnum,label.y=comparisonLine,
+            ) +
+        scale_x_discrete(
+          limits = c("ctrl(EU)", "ctrl(CN)", "MCI(CN)"),
+          labels=c("ctrl(EU)"="Europe\nctrl", "ctrl(CN)"="China\nctrl","MCI(CN)"="China\nMCI"))+
+        scale_y_continuous(breaks = ytick)+
+      coord_cartesian(ylim=c(ymin, ymax), clip="off")+
+          labs(title = "",
+               x = "",
+               y = ylabel)
+  print(p)
+}
+
+```
+
+## [Fig 4D] show the difference in actual and expected score
+```{r,fig.width=2.5,fig.height=3}
+df_combine$diffScore_full<-df_combine$score_4MT-df_combine$mu_norm*15
+df_combine$diffScore_age<-df_combine$score_4MT-df_combine$mu_norm_age*15
+
+
+plot_params<-tribble(
+~groupname,  ~ymin, ~ymax, ~titlename,
+"ctrl(CN)", -6, 10, "China ctrl",
+"MCI(CN)", -10, 10, "China MCI"
+)
+# visualise the score difference  for each group
+for (i in seq_len(nrow(plot_params))){
+  groupname<-plot_params$groupname[i]
+  ymin_manual<-plot_params$ymin[i]
+  ymax_manual<-plot_params$ymax[i]
+  titlename<-plot_params$titlename[i]
+  
+  df_tmp<-df_combine%>%filter(newgroup%in%groupname, age<90, yrEdu>=4)
+  test_full_again0<-t.test(df_tmp$diffScore_full,mu=0)
+  test_age_again0<-t.test(df_tmp$diffScore_age,mu=0)
+  test_fullVsage<-t.test(df_tmp$diffScore_full, df_tmp$diffScore_age, paired=TRUE)
+  
+  print(sprintf(
+    "%s,actual-expected 4MT score (full): mean=%.1f, SD=%.1f",
+    groupname,
+    mean(df_tmp$diffScore_full, na.rm = TRUE),
+    sd(df_tmp$diffScore_full, na.rm = TRUE)
+  ))
+  
+  print(sprintf(
+    "%s,actual-expected 4MT score (ageOnly): mean=%.1f, SD=%.1f",
+    groupname,
+    mean(df_tmp$diffScore_age, na.rm = TRUE),
+    sd(df_tmp$diffScore_age, na.rm = TRUE)
+  ))
+  
+  df_long<-df_tmp%>%pivot_longer(cols=c("diffScore_full","diffScore_age"),names_to="model",values_to="diffScore")%>%mutate(model=factor(model, level=c("diffScore_full","diffScore_age")))
+  
+  p_to_star <- function(p) {
+    case_when(
+      p < 0.001  ~ "***",
+      p < 0.01   ~ "**",
+      p < 0.05   ~ "*",
+      TRUE       ~ "ns"
+    )
+  }
+  
+  star1  <- p_to_star(test_full_again0$p.value)
+  star2  <- p_to_star(test_age_again0$p.value)
+  star12 <- p_to_star(test_fullVsage$p.value)
+  
+  ymax <- max(df_long$diffScore, na.rm = TRUE)
+  yrange <- diff(range(df_long$diffScore, na.rm = TRUE))
+  
+  p<-ggviolin(df_long,
+                x = "model", y = "diffScore",
+            color = "model", 
+            add = "jitter", legend = "none", add.params=dot_param)+
+    geom_hline(yintercept=0)+
+    # col1 > 0
+    annotate(
+      "text",
+      x = 1,
+      y = ymax + 0.05 * yrange,
+      label = star1,
+      size = 5
+    ) +
+  
+    # col2 > zero
+    annotate(
+      "text",
+      x = 2,
+      y = ymax + 0.05 * yrange,
+      label = star2,
+      size = 5
+    ) +
+  
+    # paired col1 versus col2
+    stat_compare_means(
+      comparisons = list(c("diffScore_full", "diffScore_age")),
+      paired = TRUE,
+      method = test_type,
+      label = "p.signif",
+      label.y = ymax + 0.20 * yrange,
+      symnum.args=custom_symnum
+    ) +
+    labs(
+      title=titlename,
+      x="",
+      y="actual-expected score")+
+    scale_x_discrete(
+       limits = c("diffScore_full", "diffScore_age"),
+      labels=c("diffScore_full"="full", "diffScore_age"="age only"))+
+    scale_y_continuous(limits=c(ymin_manual,ymax_manual))+
+    theme(plot.title=element_text(hjust=0.5))
+  print(p)
+}
+```
+# [Fig 4F] compare age effect in Chinese and European norm (newer model with linear interaction effect)
+```{r,fig.width=3.5,fig.height=2.5}
+ageMin_common<-max(min(df_combine$age[df_combine$newgroup=="ctrl(EU)"]),min(df_combine$age[df_combine$newgroup=="ctrl(CN)"]))
+ageMax_common<-min(max(df_combine$age[df_combine$newgroup=="ctrl(EU)"]),max(df_combine$age[df_combine$newgroup=="ctrl(CN)"]))
+
+# when raw age is used
+model_EU_CN_rawAge <- lm(score_4MT ~ age * newgroup, data = df_combine%>%filter(newgroup%in%c("ctrl(EU)","ctrl(CN)"), age>=ageMin_common, age<=ageMax_common))
+summary(model_EU_CN_rawAge)
+
+# when centered age is used
+df_tmp <- df_combine%>%filter(newgroup%in%c("ctrl(EU)","ctrl(CN)"), age>=ageMin_common, age<=ageMax_common) %>%
+  mutate(
+    age_c = age - mean(age),
+    group = relevel(factor(newgroup), ref = "ctrl(EU)")
+  )
+model_EU_CN <- lm(score_4MT ~ age_c * group, data = df_tmp)
+summary(model_EU_CN)
+
+# visualise the age effect of 4MT in Chinese and European data (in the same age range)
+ggplot(df_tmp, aes(x = age, y = score_4MT, colour = newgroup)) +
+  # European data points
+  geom_jitter(
+    data = df_tmp %>% filter(newgroup == "ctrl(EU)"),
+    width = 0.12,
+    height = 0.12,
+    shape = 16,# circle
+    alpha = 1.0,
+    size = 0.8,
+    show.legend = TRUE
+  ) +
+
+  # Chinese data points, plotted on top
+  geom_jitter(
+    data = df_tmp %>% filter(newgroup == "ctrl(CN)"),
+    width = 0.12,
+    height = 0.12,
+    shape = 24,#triangle
+    fill = my_colours[["ctrl(CN)"]],
+    colour = "black",
+    stroke = 0.8,
+    alpha = 0.85,
+    size = 1.5,
+    show.legend = TRUE,
+  ) +
+
+  geom_smooth(
+    aes(fill = newgroup),
+    method = "lm",
+    se = TRUE,
+    alpha = 0.15,
+    linewidth = 1,
+    show.legend=FALSE
+  ) +
+  scale_colour_manual(
+    values = my_colours,
+    breaks = c("ctrl(EU)", "ctrl(CN)"),
+    labels = c("Europe ctrl", "China ctrl"),
+    name = NULL,
+    guide = guide_legend(
+      override.aes = list(
+        shape = c(16, 24),
+        fill = c("#0072B2", "#56B4E9"),
+        size = c(2, 3),
+        alpha = 1,
+        stroke = 0.5
+      )
+    )
+  ) +
+  scale_fill_manual(
+    values = my_colours,
+    guide = "none"
+  )+
+  labs(y="Raw 4MT score", x="Age (years)")+
+  theme_classic()
+```
+# [Fig 4G] Plot ROC curve and compute AUC in China
+```{r, fig.width=2.2,fig.height=3}
+df_tmp<-df_combine%>%filter(age<90 & yrEdu>=4)
+roc_raw <- roc(
+  response = df_tmp$newgroup,
+  predictor = df_tmp$score_4MT,
+  levels = c("ctrl(CN)", "MCI(CN)"),
+  direction = ">"
+)
+roc_adj <- roc(
+  response = df_tmp$newgroup,
+  predictor = df_tmp$adj_4MT_age,
+  levels = c("ctrl(CN)", "MCI(CN)"),
+  direction = ">"
+)
+
+# get optimal threshold
+opt_cutoff_raw<-coords(roc_raw, x="best", best.method="youden",ret=c("threshold","specificity","sensitivity","youden"))
+opt_cutoff_adj<-coords(roc_adj, x="best", best.method="youden",ret=c("threshold","specificity","sensitivity","youden"))
+print(opt_cutoff_raw)
+print(opt_cutoff_adj)
+ci.auc(roc_raw)
+ci.auc(roc_adj)
+# test whether two AUCs differ statistically
+roc.test(roc_raw, roc_adj, method = "delong")
+
+# 2. Store in a named list with formatted AUC labels for the legend
+roc_list <- setNames(
+  list(roc_raw, roc_adj),
+  c(
+    paste0("Raw(AUC = ", round(auc(roc_raw), 2), ")"),
+    paste0("Adjusted(AUC = ", round(auc(roc_adj), 2), ")")
+  )
+)
+
+# 3. Plot both curves together
+ggroc(roc_list, linewidth = 1.2, legacy.axes = TRUE) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
+  scale_colour_manual(values = c("steelblue", "tomato")) +
+  labs(
+    title = "China ctrl vs. MCI",
+    x = "1 - Specificity",
+    y = "Sensitivity",
+    colour=""
+  ) +
+  theme_classic()+
+  theme(legend.position = c(0.56, 0.22), # Places legend neatly inside the bottom
+        legend.background=element_blank(),
+        legend.key=element_blank(),
+        plot.title = element_text(hjust = 0.5) # Centres the main plot title
+  )
+
+rocTable<-data.frame(thresholds=roc_raw$thresholds,sensitivities=roc_raw$sensitivities,specificities=roc_raw$specificities)
+rocTable<-rocTable%>%mutate(youden=sensitivities+specificities-1)
+print(rocTable)
+```
+
+# [Fig 4H,I] compare Europe MCI-, MCI+ and China MCI 4MT score
+```{r,fig.width=2.5,fig.height=3}
+plot_params<-tribble(
+~var, ~ylabel, ~ymin, ~ymax, ~ytick, ~comparisonLine,
+"age", "Age (years)", 35, 100,seq(50,90,20),NULL,
+"yrEdu","Education (years)", 0,40, seq(0,40,10),c(30,33,36),
+"score_4MT", "Raw 4MT score", 0,23,seq(0,15,5),NULL,
+"adj_4MT", "Full-adjusted 4MT centile", -10,120,seq(0,100,20),NULL,
+"adj_4MT_age", "Age-adjusted 4MT centile", -10,120,seq(0,100,20),NULL
+)
+for (i in seq_len(nrow(plot_params))){
+  var    <- plot_params$var[i]
+  ylabel <- plot_params$ylabel[i]
+  ymin   <- plot_params$ymin[i]
+  ymax   <- plot_params$ymax[i]
+  ytick  <- plot_params$ytick[[i]]
+  comparisonLine <-plot_params$comparisonLine[[i]]
+  
+  df_tmp<-df_combine%>%filter(group%in%c("MCI-(EU)","MCI+(EU)","MCI(CN)"))
+
+  p<-ggviolin(df_tmp,
+              x = "group", y = var,
+          color = "group", palette = my_colours,
+          add = "jitter", legend = "none", add.params=dot_param) +
+          stat_compare_means(
+            comparison=list(c("MCI-(EU)","MCI+(EU)"), c("MCI+(EU)","MCI(CN)"), c("MCI-(EU)", "MCI(CN)")),
+            method = test_type,
+            label="p.signif",symnum.args=custom_symnum,label.y=comparisonLine,
+            ) +
+        scale_x_discrete(labels=c("MCI-(EU)"="Europe\nMCI-", "MCI+(EU)"="Europe\nMCI+","MCI(CN)"="China\nMCI"))+
+        scale_y_continuous(breaks = ytick)+
+      coord_cartesian(ylim=c(ymin, ymax), clip="off")+
+          labs(title = "",
+               x = "",
+               y = ylabel)
+  print(p)
+}
+```
+
+## temporal stability measures from EPAD
+```{r}
+library(psych) # for ICC calculation
+# predict FMT based on age,yrEdu,sex for visit2,3,4...
+df_epad_clean<-df_total%>%filter(yrEdu>0)
+pred<-predictAll(model5, newdata=df_epad_clean%>%select(age,yrEdu,sex), type="response")
+df_epad_clean <- df_epad_clean %>%
+  mutate(
+    mu_norm = pred$mu,
+    sigma_norm = pred$sigma,
+
+    # Lower-tail normative percentile
+    norm_percentile = pBB(
+      score_4MT,
+      mu = mu_norm,
+      sigma = sigma_norm,
+      bd = 15
+    ),
+   # Normative percentile for mid level, to account for discrete 4MT score and make the probability density symmetric
+    p_mass = dBB(
+      score_4MT,
+      mu = mu_norm,
+      sigma = sigma_norm,
+      bd = 15
+    ),
+
+    norm_percentile_mid = norm_percentile - 0.5 * p_mass,
+    
+   adj_4MT=norm_percentile_mid*100
+  )
+
+
+# prepare the EPAD multivisit data in wide format
+fmt_wide<-df_epad_clean%>%mutate(score=score_4MT,cdr=cdr_global_score)%>%filter(dementia_diagnosed=="N")%>%select(subID,visit,date,cdr,score,abeta,adj_4MT)%>%pivot_wider(names_from=visit,values_from=c(score,date,cdr,abeta,adj_4MT),names_glue="{visit}_{.value}")
+
+fmt_wide_ctrl<-df_epad_clean%>%mutate(score=score_4MT,cdr=cdr_global_score)%>%filter(dataset=="EPAD",dementia_diagnosed=="N",cdr==0,score>=0)%>%select(subID,visit,date,cdr,score,abeta,adj_4MT)%>%pivot_wider(names_from=visit,values_from=c(score,date,cdr,abeta,adj_4MT),names_glue="{visit}_{.value}")
+
+# first check the elapsed time between visit
+elapsed_summary<-fmt_wide_ctrl%>%mutate(
+    across(V1_date:V5_date, as.Date),
+    V2_elapsed = as.numeric(V2_date - V1_date),
+    V3_elapsed = as.numeric(V3_date - V1_date),
+    V4_elapsed = as.numeric(V4_date - V1_date),
+    V5_elapsed = as.numeric(V5_date - V1_date),
+    
+    V2_V1_elapsed = as.numeric(V2_date - V1_date),
+    V3_V2_elapsed = as.numeric(V3_date - V2_date),
+    V4_V3_elapsed = as.numeric(V4_date - V3_date),
+    V5_V4_elapsed = as.numeric(V5_date - V4_date)
+  ) %>%
+  select(V2_V1_elapsed:V5_V4_elapsed) %>%
+  pivot_longer(
+    everything(),
+    names_to = "visit",
+    values_to = "elapsed_days"
+  ) %>%
+  group_by(visit) %>%
+  summarise(
+    n = sum(!is.na(elapsed_days)),
+    mean_days = mean(elapsed_days, na.rm = TRUE),
+    SD_days = sd(elapsed_days, na.rm = TRUE),
+    min_days = min(elapsed_days, na.rm = TRUE),
+    max_days = max(elapsed_days, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+elapsed_summary
+
+# show ICC (intraclass classification) table for raw score and demographically adjusted score
+icc_result_V12=ICC(fmt_wide_ctrl%>%filter(!is.na(V1_score), !is.na(V2_score))%>%select(V1_score,V2_score))
+print(icc_result_V12)
+
+icc_result_V12_adj=ICC(fmt_wide_ctrl%>%filter(!is.na(V1_score), !is.na(V2_score))%>%select(V1_adj_4MT,V2_adj_4MT))
+print(icc_result_V12_adj)
+
+
+# display the signed and unsigned difference in 4MT score between the two visits
+fmt_wide_ctrl<-fmt_wide_ctrl%>%mutate(change=V2_score-V1_score)
+print(sprintf("\nV2>V1 score: %.3f, V2<V1 score: %.3f, V2==V1 score:%.3f",mean(fmt_wide_ctrl$change>0, na.rm=TRUE), mean(fmt_wide_ctrl$change<0,na.rm=TRUE), mean(fmt_wide_ctrl$change==0,na.rm=TRUE)))
+
+print(sprintf("abs(V2-V1 score_: mean:%.1f, SD:%.1f",mean(abs(fmt_wide_ctrl$change), na.rm=TRUE), sd(abs(fmt_wide_ctrl$change),na.rm=TRUE)))
+print(sprintf("raw(V2-V1 score_: mean:%.1f, SD:%.1f",mean(fmt_wide_ctrl$change, na.rm=TRUE), sd(fmt_wide_ctrl$change,na.rm=TRUE)))
+
+# to know the number of people who would be diagnosed impaired or not at two visits
+# when using raw 4MT score with cut-off of <=8 or adjusted centile score <40th (these cut-off are chosen from normative data)
+thres_raw<-8
+thres_adj<-40
+fmt_wide_ctrl <- fmt_wide_ctrl %>%
+  mutate(
+    status_v1 = if_else(V1_score <= thres_raw, paste0("≤",thres_raw), paste0(">",thres_raw)),
+    status_v2 = if_else(V2_score <= thres_raw, paste0("≤",thres_raw), paste0(">",thres_raw)),
+    status_v1_adj = if_else(V1_adj_4MT <= thres_adj, paste0("≤",thres_adj), paste0(">",thres_adj)),
+    status_v2_adj = if_else(V2_adj_4MT <= thres_adj, paste0("≤",thres_adj), paste0(">",thres_adj))
+  )
+
+print(table(
+  V1 = fmt_wide_ctrl$status_v1,
+  V2 = fmt_wide_ctrl$status_v2
+))
+print(table(
+  V1 = fmt_wide_ctrl$status_v1_adj,
+  V2 = fmt_wide_ctrl$status_v2_adj
+))
+
+```
+## [Fig 5A] rank correlation as a way of showing test-retest reliability
+```{r, fig.width=3, fig.height=2.5}
+#------------------------------------------------------------
+# 1. Prepare V1-V2 dataset
+#------------------------------------------------------------
+
+v1_v2 <- fmt_wide_ctrl %>%
+  select(subID, V1_score, V2_score, V1_date, V2_date) %>%
+  filter(!is.na(V1_score), !is.na(V2_score)) %>%
+  mutate(
+    V1_date = as.Date(V1_date),
+    V2_date = as.Date(V2_date),
+
+    # Change / practice effect
+    change = V2_score - V1_score,
+
+    # Bland-Altman x-axis
+    mean_score = (V1_score + V2_score) / 2,
+
+    # Retest interval
+    interval_days = as.numeric(V2_date - V1_date)
+  )
+spearman <- cor.test(
+  v1_v2$V1_score,
+  v1_v2$V2_score,
+  method = "spearman",
+  exact = FALSE
+)
+spearman
+
+p_scatter <- ggplot(v1_v2, aes(x = V1_score, y = V2_score)) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "solid",
+    linewidth = 0.8,
+    color="red"
+  ) +
+  geom_jitter(
+    width = 0.12,
+    height = 0.12,
+    alpha = 0.45,
+    size = 0.5
+  ) +
+  scale_x_continuous(
+    breaks = 0:15,
+    limits = c(-0.3, 15.3)
+  ) +
+  scale_y_continuous(
+    breaks = 0:15,
+    limits = c(-0.3, 15.3)
+  ) +
+  coord_equal() +
+  labs(
+    x = "Visit 1 score",
+    y = "Visit 2 score"
+  ) +
+  xlim(-0.3,15.3)+
+  theme_classic(base_size = 12)
+
+p_scatter
+```
+
+
+
+## [Fig 5B] Bland-Atlaman statistics and plot
+```{r, fig.width=3, fig.height=2.5}
+BA_mean <- mean(v1_v2$change)
+BA_SD   <- sd(v1_v2$change)
+
+BA_lower <- BA_mean - 1.96 * BA_SD
+BA_upper <- BA_mean + 1.96 * BA_SD
+
+BA_stats <- data.frame(
+  mean_difference = BA_mean,
+  SD_difference = BA_SD,
+  lower_LOA = BA_lower,
+  upper_LOA = BA_upper
+)
+
+BA_stats
+p_bland_altman <- ggplot(
+  v1_v2,
+  aes(x = mean_score, y = change)
+) +
+  geom_jitter(
+    width = 0.08,
+    height = 0.08,
+    alpha = 0.45,
+    size = 0.5
+  ) +
+
+  # Zero = no change
+  geom_hline(
+    yintercept = 0,
+    linewidth = 0.6
+  ) +
+
+  # Mean difference
+  geom_hline(
+    yintercept = BA_mean,
+    linetype = "solid",
+    linewidth = 0.9,
+    color="blue"
+  ) +
+
+  # 95% limits of agreement
+  geom_hline(
+    yintercept = BA_lower,
+    linetype = "dashed",
+    linewidth = 0.8,
+    color="blue"
+  ) +
+  geom_hline(
+    yintercept = BA_upper,
+    linetype = "dashed",
+    linewidth = 0.8,
+    color="blue"
+  ) +
+  labs(
+    x = "Mean of visit 1 and visit 2 score",
+    y = "Visit 2 - visit 1 score"
+  ) +
+  theme_classic(base_size = 12)
+
+p_bland_altman
+```

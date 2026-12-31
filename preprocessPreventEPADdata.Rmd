@@ -1,0 +1,264 @@
+---
+title: "preprocessPreventEPADdata"
+author: "Misun Kim"
+date: "2026-12-30"
+output: html_document
+---
+
+This is an [R Markdown](http://rmarkdown.rstudio.com) Notebook. When you execute code within the notebook, the results appear beneath the code. 
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# set up library
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+```
+# set up directory
+Assume that researchers use AD Workbench and mounted PREVENT data in dir_prevent and EPAD data in dir_epad. Change them accordingly if raw files are placed elsewhere
+```{r}
+dir_prevent<-"~/work/Prevent/data"
+dir_epad<-"~/work/EPAD dataset/fair-4mt-access-1-34526-2325"
+```
+
+# prepare Prevent data
+```{r}
+prevent_demo<-read.csv(file.path(dir_prevent,"ecrf_demographics.csv")) # 
+prevent_ace<-read.csv(file.path(dir_prevent,"ecrf_ace_iii.csv")) # Addenbrookes cognitive Examination 3 
+prevent_fmt<-read.csv(file.path(dir_prevent,"ecrf_four_mountains_supermarket_tasks.csv")) # 
+
+df<-left_join(prevent_demo%>%select(subjectID,age,nbeduc,sex,centre,ethnicity),prevent_ace%>%select(subjectID,ace_score),by="subjectID")
+
+# rename the long name of mount_task1, mount_task2,... to A1, A2, ..
+old_names<-paste0("mount_task",1:15)
+new_names<-paste0("A",1:15)
+names(prevent_fmt)[names(prevent_fmt)%in% old_names]<-new_names
+# Response 1,2,3,4,-8 corresponds to top left, top right, bottom left, bottom right, not known
+# Code it back to more meaningful category Target, Spatial, Configural, Element, Other 
+prevent_fmt<-prevent_fmt%>%
+  mutate(across(A1:A15,~ifelse(.x==-8,5,.x)))%>%
+      mutate(across(A1:A15, ~ replace(.x, is.na(.x), 5)))
+# This is the order of foil type for each item
+foilOrder<-c('SCTEO','ESTCO','ECSTO','TSCEO','CSTEO','CTESO','ECTSO','TSECO','SECTO','CTSEO','CETSO','TESCO','ESCTO','TCSEO','TECSO')
+for (i in 1:15){
+  letters<-strsplit(foilOrder[i],"")[[1]]
+  prevent_fmt[[paste0("A",i)]]<-letters[prevent_fmt[[paste0("A",i)]]]
+}
+
+# combine 4mt response data into demographic df
+df<-left_join(df, prevent_fmt%>%select(subjectID,A1:A15),by="subjectID")
+# Add whether the repsonse is correct or not, C1, C2, ... C15 and add the sum of correct items
+df <- df %>%
+  mutate(across(A1:A15, ~ifelse( .x == "T",1,0), .names="{.col}_tmp")) %>%
+  rename_with(~paste0("C",1:15), ends_with("_tmp"))%>%
+  mutate(score_4MT=rowSums(across(A1:A15, ~.x=="T")))
+
+# add site information
+site_lookup <- data.frame(
+  centre = c(
+    "WL","ED","OX","CB","DB"
+  ),
+  city = c(
+    "London", "Edinburgh","Oxford","Cambridge","Dublin"
+  ),
+  country = c(
+    "United Kingdom", "United Kingdom", "United Kingdom", "United Kingdom", "Ireland" 
+  ),
+  stringsAsFactors = FALSE
+)
+df<-left_join(df, site_lookup, by="centre")
+# rename some variable name for consistency with EPAD
+df<-df%>%rename(yrEdu=nbeduc, subID=subjectID, site_id=centre)
+df<-df%>%mutate(dataset="PREVENT", visit="V1")
+df_prevent<-df%>%filter(!is.na(ace_score))
+# remove participants where all 15 items response are other/no response. It is probably technical issue or task comprehension
+df_prevent<-df_prevent%>%filter(rowSums(df_prevent[paste0("A",1:15)]=="O")!=15)
+
+```
+
+## Clean up EPAD data from multiple version of saved data. 
+
+```{r}
+fmt_uedin <-read.csv(file.path(dir_epad,"v_imi_epadlcs_four_mountains_uedin.csv")) # initial 4MT test collected by ipad on univ edinburgh, it contains both choice and RT information
+fmt_medavante <-read.csv(file.path(dir_epad,"v_imi_epadlcs_four_mountains_medavante.csv")) # doesn't contain RT information because it's experimenter recorded copy from ipad copy. It is mostly overlapping with uedin-university of edinburgh IPAD version, but some data missing in uedin due to ipad data logging issue exist in medavantae. I found 1% discrepancy between the uedin and medavante choice data, I assume electronically measured uedin data is accurate, and there is human error in medavante choice data which creates discrepancy between uedin and medavante.  
+fmt_tabcat <-read.csv(file.path(dir_epad,"v_imi_epadlcs_four_mountains_tabcat.csv")) # latest version of 4MT deployment since September 2019, mostly contain Visit 5 data contain both choice and RT data
+
+fmt_uedin<-fmt_uedin%>%mutate(date_uedin=as.Date(assessment_date))%>%select(-assessment_date)
+fmt_medavante<-fmt_medavante%>%mutate(date_medavante=as.Date(assessment_date))%>%select(-assessment_date)
+
+for (i in 1:15){
+  mark_col   <- paste0("fms_med_item", i, "_mark")
+  answer_col <- paste0("fms_med_item", i, "_answer")
+
+  idx <- fmt_medavante[[mark_col]] == "Incorrect" &
+         fmt_medavante[[answer_col]] == ""
+
+  fmt_medavante[[answer_col]][idx] <- "timeout"
+}
+
+fmt_tabcat<-fmt_tabcat%>%mutate(date_tabcat=as.Date(assessment_date))%>%select(-assessment_date)
+
+fmt_all<-left_join(fmt_uedin,fmt_medavante,by=c('patient_id','visit'))
+fmt_all<-left_join(fmt_all,fmt_tabcat,by=c('patient_id','visit'))
+
+# Treat empty strings as missing
+fms_cols <- unlist(lapply(1:15, function(i) {
+  c(
+    paste0("fms_uedin_answer", i),
+    paste0("fms_med_item", i, "_answer"),
+    paste0("fms_t", i, "_choice")
+  )
+}))
+
+fmt_all <- fmt_all %>%
+  mutate(
+    across(
+      all_of(fms_cols),
+      ~ na_if(trimws(as.character(.x)), "")
+    )
+  )
+
+# Check each of the 15 items and discrepancy between choice values between three version of data log
+for (i in 1:15) {
+
+  cols <- c(
+    paste0("fms_uedin_answer", i),
+    paste0("fms_med_item", i, "_answer"),
+    paste0("fms_t", i, "_choice")
+  )
+
+  fmt_all[[paste0("fms_item", i, "_discrepancy")]] <-
+    apply(fmt_all[cols], 1, function(x) {
+      x <- x[!is.na(x)]
+      length(unique(x)) > 1
+    })
+  
+  cat(sprintf("discrepancy item%d,%.3f\n",i,fmt_all[[paste0("fms_item", i, "_discrepancy")]]%>%mean))
+
+}
+# Overall flag: TRUE if any of the 15 items disagree
+discrepancy_cols <- paste0("fms_item", 1:15, "_discrepancy")
+fmt_all <- fmt_all %>%
+  mutate(
+    fms_any_discrepancy = if_any(
+      all_of(discrepancy_cols),
+      ~ .x
+    )
+  )
+# collate and clean up FMT table
+# for each of 15 choice item, 
+# assign the choice from Uedin data if data is available
+# if not looks for medavantae data, then if not, get tabcat data
+for (i in 1:15) {
+  fmt_all[[paste0("A",i)]]<-coalesce(
+        fmt_all[[paste0("fms_uedin_answer", i)]],
+    fmt_all[[paste0("fms_med_item", i, "_answer")]],
+    fmt_all[[paste0("fms_t", i, "_choice")]]
+  )
+}  
+for (i in 1:15) {
+  fmt_all[[paste0("RT",i)]]<-coalesce(
+        fmt_all[[paste0("fms_uedin_reactiontime", i)]],
+    fmt_all[[paste0("fms_t", i, "_rt")]]
+  )
+}
+fmt_clean<-fmt_all%>%select(patient_id,visit,A1:A15, RT1:RT15, date_uedin)%>%rename(date=date_uedin)
+
+# Add whether the repsonse is correct or not, C1, C2, ... C15 and add the sum of correct items
+fmt_clean<-fmt_clean%>%mutate(across(A1:A15, ~ifelse( .x == "T",1,0), .names="{.col}_tmp")) %>%
+  rename_with(~paste0("C",1:15), ends_with("_tmp"))
+
+fmt_clean<-fmt_clean%>%mutate(score_4MT=rowSums(across(A1:A15, ~.x=="T")))
+# convert RT in miliseconds to seconds
+fmt_clean<-fmt_clean%>%mutate(across(RT1:RT15, ~ .x / 1000))
+
+```
+## clean up biomarker info in EPAD
+```{r}
+CSF_raw <- read.csv(file.path(dir_epad,"v_imi_epadlcs_csf.csv"))
+
+CSF_in<-CSF_raw%>%filter(ptau_result!='', abeta_1_42_result!='',!is.na(abeta_1_42_result),!is.na(ptau_result))
+
+# clean biomarker result
+CSF_in <- CSF_in %>%
+  mutate(ptau=ifelse(ptau_result == "<8", 8, ptau_result))%>%
+  mutate(ptau=as.numeric(ptau))%>%
+  mutate(ttau=ifelse(ttau_result == "<80", 80, ttau_result))%>%
+  mutate(ttau=as.numeric(ttau))%>%
+  mutate(abeta_1_42_result=ifelse(abeta_1_42_result=="<200",200,abeta_1_42_result))%>%
+  mutate(abeta=ifelse(abeta_1_42_result==">1700",stringr::str_extract(abeta_1_42_comments, "\\d+"),abeta_1_42_result))%>%
+  mutate(abeta=as.numeric(abeta))%>%
+  select(patient_id,visit,ptau,ttau,abeta,csf_sample_date)
+```
+
+## Add basic demographic, and CSF info into 4MT dataframe. And exclude visit diagnosed with dementia/MCI because EPAD data contains small number of participant diagnosed with dementia at their visit. Some participant was undiagnosed on V1, but diagnosed with dementia on subsequent visit V2, therefore data on V1 is still valid. I will add the site and country info
+
+```{r}
+dementia_in <- read.csv(file.path(dir_epad,"v_imi_epadlcs_dementia_diag.csv"))
+demographics_in <- read.csv(file.path(dir_epad,"v_imi_epadlcs_socio_demographics.csv")) 
+CDR_in <- read.csv(file.path(dir_epad,"v_imi_epadlcs_cdr.csv"))
+
+# combine 4MT and dementia diagnosis info, remove missing 4MT score data
+df<-fmt_clean%>%left_join(dementia_in%>%select(patient_id,visit,dementia_diagnosed),
+                                   by=c("patient_id","visit"))%>%
+                                  filter(!is.na(score_4MT))
+
+# add demographic (sex, age, education, site infomration)
+demographics_in<-demographics_in%>%mutate(age_months = ifelse(is.na(age_months), 0, age_months))%>%
+  mutate(age=age_years+age_months/12)
+df<-left_join(df, demographics_in%>%select(patient_id,age,gender,years_education, site_name,ethnicity), by=c("patient_id"))
+
+# add CSF information
+df<-left_join(df, CSF_in%>%select(patient_id,visit,ptau,ttau,abeta),by=c("patient_id","visit"))
+
+# add CDR (clinical dementia rating) info
+df<-left_join(df, CDR_in%>%select(patient_id,visit,cdr_global_score),by=c("patient_id","visit"))
+
+# fix the name of some columns for consistency
+df<-df%>%rename(subID=patient_id,sex=gender, yrEdu=years_education)%>%
+  mutate(subID=as.character(subID))%>%
+  mutate(dataset="EPAD")
+df$sex[df$sex=="m"]="Male"
+df$sex[df$sex=="f"]="Female"
+```
+## add site and country info
+```{r}
+epad_lookup <- data.frame(
+  site_name = c(
+    "BBRC", "CITA", "FUNDACIO ACE", "SANTANDER", "UEDIN", "TAYSIDE", 
+    "GLASGOW", "GRAMPIAN", "UOXF", "BRISTOL", "WLMHT", "CAMBRIDGE", 
+    "MANCHESTER", "CHUT", "LILLE", "PARIS NORD", "MONTPELLIER", "NANTES", 
+    "PARIS LA PITIE SALPETRIERE", "VUMC", "UNIGE", "LAUSANNE-CHUV", "KI", 
+    "GOTHENBURG", "LEUVEN", "BRUSSELS CUSL", "BRESCIA", "PERUGIA", 
+    "AEGINITION HOSPITAL ATHENS"
+  ),
+  city = c(
+    "Barcelona", "San Sebastián", "Barcelona", "Santander", "Edinburgh", "Dundee", 
+    "Glasgow", "Aberdeen", "Oxford", "Bristol", "London", "Cambridge", 
+    "Manchester", "Toulouse", "Lille", "Paris", "Montpellier", "Nantes", 
+    "Paris", "Amsterdam", "Geneva", "Lausanne", "Stockholm", 
+    "Gothenburg", "Leuven", "Brussels", "Brescia", "Perugia", 
+    "Athens"
+  ),
+  country = c(
+    "Spain", "Spain", "Spain", "Spain", "United Kingdom", "United Kingdom", 
+    "United Kingdom", "United Kingdom", "United Kingdom", "United Kingdom", "United Kingdom", "United Kingdom", 
+    "United Kingdom", "France", "France", "France", "France", "France", 
+    "France", "Netherlands", "Switzerland", "Switzerland", "Sweden", 
+    "Sweden", "Belgium", "Belgium", "Italy", "Italy", 
+    "Greece"
+  ),
+  stringsAsFactors = FALSE
+)
+
+df<-left_join(df, epad_lookup, by='site_name')%>%rename(site_id=site_name)
+df_epad<-df
+```
+
+#combine all data sets into one
+```{r}
+df_total<-bind_rows(df_prevent, df_epad)
+write.csv(df_total,'data_all_20261007.csv')
+```
